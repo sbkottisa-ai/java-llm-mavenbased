@@ -13,7 +13,7 @@
     <name>LangChain4j :: Integration :: Infinispan</name>
 
     <properties>
-        <infinispan.version>16.0.5</infinispan.version>
+        <infinispan.version>16.0.8</infinispan.version>
     </properties>
 
     <dependencyManagement>
