@@ -5,8 +5,10 @@ import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import dev.langchain4j.service.tool.ToolExecutor;
 import dev.langchain4j.service.tool.ToolProvider;
+import dev.langchain4j.service.tool.ToolProviderRequest;
 import dev.langchain4j.service.tool.ToolProviderResult;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -14,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 
 import static dev.langchain4j.agent.tool.SearchBehavior.ALWAYS_VISIBLE;
+import static dev.langchain4j.agent.tool.SearchBehavior.NOT_SEARCHABLE;
 import static dev.langchain4j.agent.tool.ToolSpecification.METADATA_SEARCH_BEHAVIOR;
 import static dev.langchain4j.internal.Utils.copy;
 import static dev.langchain4j.internal.Utils.getOrDefault;
@@ -63,9 +66,18 @@ public class Skills {
     }
 
     /**
-     * Returns the {@link ToolProvider} that exposes the {@code activate_skill}
-     * and {@code read_skill_resource} tools to the LLM.
-     * Pass this to {@code AiServices.builder(...).toolProvider(...)}.
+     * Returns the {@link ToolProvider} that exposes skill-related tools to the LLM. TODO
+     * <p>
+     * The provider supplies:
+     * <ul>
+     *     <li>{@code activate_skill} and optionally {@code read_skill_resource} (always visible)</li>
+     *     <li>Skill-scoped tools tagged as {@code NOT_SEARCHABLE} — present in
+     *         {@code availableTools} but hidden from the LLM until the skill is activated</li>
+     * </ul>
+     * When the LLM calls {@code activate_skill}, the tool result carries metadata
+     * that causes the activated skill's tools to appear in subsequent LLM calls.
+     * <p>
+     * Pass it to {@code AiServices.builder(...).toolProviders(skills.toolProvider())}.
      */
     public ToolProvider toolProvider() {
         return toolProvider;
@@ -98,11 +110,6 @@ public class Skills {
     }
 
     private ToolProvider createToolProvider(Builder builder) {
-        Map<String, Skill> skillsByName = new LinkedHashMap<>();
-        skills.forEach(skill -> skillsByName.put(skill.name(), skill));
-
-        Map<ToolSpecification, ToolExecutor> tools = new HashMap<>();
-
         ActivateSkillToolConfig asc = getOrDefault(builder.activateSkillToolConfig, ActivateSkillToolConfig.builder().build());
 
         ToolSpecification activateSkillTool = ToolSpecification.builder()
@@ -115,31 +122,66 @@ public class Skills {
                 .addMetadata(METADATA_SEARCH_BEHAVIOR, ALWAYS_VISIBLE)
                 .build();
 
-        tools.put(activateSkillTool, new ActivateSkillToolExecutor(asc, skillsByName));
-
         boolean hasResources = skills.stream().anyMatch(skill -> !skill.resources().isEmpty());
-        if (hasResources) {
-            ReadResourceToolConfig rrc = getOrDefault(builder.readResourceToolConfig, ReadResourceToolConfig.builder().build());
+        ReadResourceToolConfig rrc = hasResources
+                ? getOrDefault(builder.readResourceToolConfig, ReadResourceToolConfig.builder().build())
+                : null;
+        ToolSpecification readResourceTool = hasResources
+                ? ToolSpecification.builder()
+                        .name(rrc.name)
+                        .description(rrc.description)
+                        .parameters(JsonObjectSchema.builder()
+                                .addStringProperty(rrc.skillNameParameterName, rrc.skillNameParameterDescription)
+                                .addStringProperty(rrc.relativePathParameterName, resolveRelativePathParameterDescription(rrc))
+                                .required(rrc.skillNameParameterName, rrc.relativePathParameterName)
+                                .build())
+                        .addMetadata(METADATA_SEARCH_BEHAVIOR, ALWAYS_VISIBLE)
+                        .build()
+                : null;
 
-            ToolSpecification readResourceTool = ToolSpecification.builder()
-                    .name(rrc.name)
-                    .description(rrc.description)
-                    .parameters(JsonObjectSchema.builder()
-                            .addStringProperty(rrc.skillNameParameterName, rrc.skillNameParameterDescription)
-                            .addStringProperty(rrc.relativePathParameterName, resolveRelativePathParameterDescription(rrc))
-                            .required(rrc.skillNameParameterName, rrc.relativePathParameterName)
-                            .build())
-                    .addMetadata(METADATA_SEARCH_BEHAVIOR, ALWAYS_VISIBLE)
-                    .build();
+        Map<String, Skill> skillsByName = new LinkedHashMap<>();
+        skills.forEach(skill -> skillsByName.put(skill.name(), skill));
 
-            tools.put(readResourceTool, new ReadResourceToolExecutor(rrc, skillsByName));
+        Map<String, List<ToolProvider>> skillScopedToolProviders = new LinkedHashMap<>();
+        for (Map.Entry<String, Skill> entry : skillsByName.entrySet()) {
+            List<ToolProvider> providers = entry.getValue().toolProviders();
+            if (providers != null && !providers.isEmpty()) {
+                skillScopedToolProviders.put(entry.getKey(), providers);
+            }
         }
+// TODO check tool overlap. allow different skills to re-use same tools
+        return request -> {
+            Map<ToolSpecification, ToolExecutor> allTools = new HashMap<>();
+            Map<String, List<String>> skillToolNames = new HashMap<>();
 
-        ToolProviderResult toolProviderResult = ToolProviderResult.builder()
-                .addAll(tools)
-                .build();
+            for (Map.Entry<String, List<ToolProvider>> entry : skillScopedToolProviders.entrySet()) {
+                String skillName = entry.getKey();
+                List<String> toolNames = new ArrayList<>();
+                for (ToolProvider delegate : entry.getValue()) {
+                    ToolProviderResult delegateResult = delegate.provideTools(request);
+                    if (delegateResult != null) {
+                        for (Map.Entry<ToolSpecification, ToolExecutor> toolEntry : delegateResult.tools().entrySet()) { // TODO propagate delegateResult.immediateReturnToolNames
+                            ToolSpecification taggedSpec = toolEntry.getKey().toBuilder()
+                                    .addMetadata(METADATA_SEARCH_BEHAVIOR, NOT_SEARCHABLE)
+                                    .build();
+                            allTools.put(taggedSpec, toolEntry.getValue());
+                            toolNames.add(taggedSpec.name());
+                        }
+                    }
+                }
+                if (!toolNames.isEmpty()) {
+                    skillToolNames.put(skillName, toolNames);
+                }
+            }
 
-        return request -> toolProviderResult;
+            allTools.put(activateSkillTool, new ActivateSkillToolExecutor(asc, skillsByName, skillToolNames));
+
+            if (hasResources) {
+                allTools.put(readResourceTool, new ReadResourceToolExecutor(rrc, skillsByName));
+            }
+
+            return ToolProviderResult.builder().addAll(allTools).build();
+        };
     }
 
     private String resolveRelativePathParameterDescription(ReadResourceToolConfig rrc) {

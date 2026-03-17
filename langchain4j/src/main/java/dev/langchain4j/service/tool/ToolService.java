@@ -5,8 +5,11 @@ import static dev.langchain4j.internal.Exceptions.runtime;
 import static dev.langchain4j.internal.Utils.copy;
 import static dev.langchain4j.internal.Utils.getAnnotatedMethod;
 import static dev.langchain4j.internal.Utils.getOrDefault;
+import static dev.langchain4j.internal.Utils.merge;
 import static dev.langchain4j.internal.Utils.isNullOrBlank;
 import static dev.langchain4j.service.IllegalConfigurationException.illegalConfiguration;
+import static dev.langchain4j.agent.tool.SearchBehavior.NOT_SEARCHABLE;
+import static dev.langchain4j.agent.tool.ToolSpecification.METADATA_SEARCH_BEHAVIOR;
 import static dev.langchain4j.service.tool.search.ToolSearchService.addFoundTools;
 
 import dev.langchain4j.Internal;
@@ -44,11 +47,12 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
+
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -127,36 +131,18 @@ public class ToolService {
                                 + "Please pass tool objects directly, not wrapped in collections.",
                         objectWithTool.getClass().getName());
             }
+        }
 
-            AtomicBoolean hasToolMethods = new AtomicBoolean(false);
-            for (Method method : objectWithTool.getClass().getDeclaredMethods()) {
-                getAnnotatedMethod(method, Tool.class).ifPresent(toolMethod -> {
-                    hasToolMethods.set(true);
-                    processToolMethod(objectWithTool, toolMethod);
-                });
+        ToolProviderResult result = toToolProviderResult(objectsWithTools.toArray());
+        for (Map.Entry<ToolSpecification, ToolExecutor> entry : result.tools().entrySet()) {
+            ToolSpecification spec = entry.getKey();
+            if (toolExecutors.containsKey(spec.name())) {
+                throw new IllegalConfigurationException("Duplicated definition for tool: " + spec.name());
             }
-
-            if (!hasToolMethods.get()) {
-                throw illegalConfiguration(
-                        "Object '%s' does not have any methods annotated with @Tool",
-                        objectWithTool.getClass().getName());
-            }
+            toolSpecifications.add(spec);
+            toolExecutors.put(spec.name(), entry.getValue());
         }
-    }
-
-    private void processToolMethod(Object object, Method method) {
-        ToolSpecification toolSpecification = toolSpecificationFrom(method);
-        if (toolExecutors.containsKey(toolSpecification.name())) {
-            throw new IllegalConfigurationException("Duplicated definition for tool: " + toolSpecification.name());
-        }
-        toolSpecifications.add(toolSpecification);
-
-        ToolExecutor toolExecutor = createToolExecutor(object, method);
-        toolExecutors.put(toolSpecification.name(), toolExecutor);
-
-        if (method.getAnnotation(Tool.class).returnBehavior() == ReturnBehavior.IMMEDIATE) {
-            immediateReturnTools.add(toolSpecification.name());
-        }
+        immediateReturnTools.addAll(result.immediateReturnToolNames());
     }
 
     private static ToolExecutor createToolExecutor(Object object, Method method) {
@@ -167,6 +153,41 @@ public class ToolService {
                 .wrapToolArgumentsExceptions(true)
                 .propagateToolExecutionExceptions(true)
                 .build();
+    }
+
+    /**
+     * Scans the given objects for {@link Tool @Tool}-annotated methods and returns a
+     * {@link ToolProviderResult} containing tool specifications, executors, and immediate
+     * return tool names.
+     *
+     * @param objectsWithTools objects containing {@link Tool @Tool}-annotated methods
+     * @return a {@link ToolProviderResult} with all discovered tools
+     * @since 1.13.0
+     */
+    public static ToolProviderResult toToolProviderResult(Object... objectsWithTools) { // TODO
+        ToolProviderResult.Builder builder = ToolProviderResult.builder();
+        for (Object object : objectsWithTools) {
+            boolean hasToolMethods = false;
+            for (Method method : object.getClass().getDeclaredMethods()) {
+                Optional<Method> annotatedMethod = getAnnotatedMethod(method, Tool.class);
+                if (annotatedMethod.isPresent()) {
+                    hasToolMethods = true;
+                    Method toolMethod = annotatedMethod.get();
+                    ToolSpecification spec = toolSpecificationFrom(toolMethod);
+                    ToolExecutor executor = createToolExecutor(object, toolMethod);
+                    builder.add(spec, executor);
+                    if (toolMethod.getAnnotation(Tool.class).returnBehavior() == ReturnBehavior.IMMEDIATE) {
+                        builder.immediateReturnToolNames(Set.of(spec.name()));
+                    }
+                }
+            }
+            if (!hasToolMethods) {
+                throw illegalConfiguration(
+                        "Object '%s' does not have any methods annotated with @Tool",
+                        object.getClass().getName());
+            }
+        }
+        return builder.build();
     }
 
     /**
@@ -244,19 +265,39 @@ public class ToolService {
         this.toolSearchService = new ToolSearchService(toolSearchStrategy);
     }
 
+    /**
+     * @since 1.13.0
+     */
     public ToolServiceContext createContext(InvocationContext invocationContext,
                                             UserMessage userMessage,
-                                            ChatMemory chatMemory) {
+                                            List<ChatMessage> messages) {
         ToolServiceContext toolServiceContext = createContext(invocationContext, userMessage);
-        if (toolSearchService == null) {
-            return toolServiceContext;
-        } else {
-            return toolSearchService.adjust(toolServiceContext, chatMemory, invocationContext);
+        if (toolSearchService != null) {
+            toolServiceContext = toolSearchService.adjust(toolServiceContext, messages, invocationContext);
+        } else if (messages != null && !toolServiceContext.availableTools().isEmpty()) {
+            List<ToolSpecification> previouslyFoundTools = ToolSearchService.findPreviouslyFoundTools(
+                    toolServiceContext.effectiveTools(), toolServiceContext.availableTools(), messages);
+            if (!previouslyFoundTools.isEmpty()) {
+                toolServiceContext = toolServiceContext.toBuilder()
+                        .effectiveTools(merge(toolServiceContext.effectiveTools(), previouslyFoundTools))
+                        .build();
+            }
         }
+        return toolServiceContext;
     }
 
     /**
-     * @deprecated use {@link #createContext(InvocationContext, UserMessage, ChatMemory)} instead
+     * @deprecated use {@link #createContext(InvocationContext, UserMessage, List)} instead
+     */
+    @Deprecated(since = "1.13.0")
+    public ToolServiceContext createContext(InvocationContext invocationContext,
+                                            UserMessage userMessage,
+                                            ChatMemory chatMemory) {
+        return createContext(invocationContext, userMessage, chatMemory.messages());
+    }
+
+    /**
+     * @deprecated use {@link #createContext(InvocationContext, UserMessage, List)} instead
      */
     @Deprecated(since = "1.12.0")
     public ToolServiceContext createContext(InvocationContext invocationContext, UserMessage userMessage) {
@@ -265,16 +306,17 @@ public class ToolService {
             return this.toolSpecifications.isEmpty()
                     ? ToolServiceContext.Empty.INSTANCE
                     : ToolServiceContext.builder()
-                            .effectiveTools(this.toolSpecifications)
-                            .availableTools(this.toolSpecifications)
-                            .toolExecutors(this.toolExecutors)
-                            .immediateReturnTools(this.immediateReturnTools)
-                            .build();
+                    .effectiveTools(this.toolSpecifications)
+                    .availableTools(this.toolSpecifications)
+                    .toolExecutors(this.toolExecutors)
+                    .immediateReturnTools(this.immediateReturnTools)
+                    .build();
         }
 
         List<ToolSpecification> toolSpecifications = new ArrayList<>(this.toolSpecifications);
         Map<String, ToolExecutor> toolExecutors = new HashMap<>(this.toolExecutors);
         Set<String> immediateReturnTools = new HashSet<>(this.immediateReturnTools);
+
         ToolProviderRequest toolProviderRequest = ToolProviderRequest.builder()
                 .invocationContext(invocationContext)
                 .userMessage(userMessage)
@@ -285,20 +327,23 @@ public class ToolService {
                 for (Map.Entry<ToolSpecification, ToolExecutor> entry :
                         toolProviderResult.tools().entrySet()) {
                     String toolName = entry.getKey().name();
-                    if (toolExecutors.putIfAbsent(toolName, entry.getValue()) == null) {
-                        toolSpecifications.add(entry.getKey());
-                    } else {
+                    if (toolExecutors.putIfAbsent(toolName, entry.getValue()) != null) {
                         throw new IllegalConfigurationException(
-                                "Duplicated definition for tool: " + entry.getKey().name());
+                                "Duplicated definition for tool: " + toolName);
                     }
+                    toolSpecifications.add(entry.getKey());
                 }
                 if (toolProviderResult.immediateReturnToolNames() != null) {
                     immediateReturnTools.addAll(toolProviderResult.immediateReturnToolNames());
                 }
             }
         });
+        List<ToolSpecification> effectiveTools = toolSpecifications.stream()
+                .filter(spec -> spec.metadata().get(METADATA_SEARCH_BEHAVIOR) != NOT_SEARCHABLE) // TODO
+                .toList();
+
         return ToolServiceContext.builder()
-                .effectiveTools(toolSpecifications)
+                .effectiveTools(effectiveTools)
                 .availableTools(toolSpecifications)
                 .toolExecutors(toolExecutors)
                 .immediateReturnTools(immediateReturnTools)
@@ -397,9 +442,7 @@ public class ToolService {
                 messages = chatMemory.messages();
             }
 
-            if (toolSearchService != null) {
-                parameters = addFoundTools(parameters, toolResults.values(), toolServiceContext.availableTools());
-            }
+            parameters = addFoundTools(parameters, toolResults.values(), toolServiceContext.availableTools());
 
             ChatRequest chatRequest = context.chatRequestTransformer.apply(
                     ChatRequest.builder()

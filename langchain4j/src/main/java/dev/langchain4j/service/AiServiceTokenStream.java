@@ -6,7 +6,6 @@ import static dev.langchain4j.internal.ValidationUtils.ensureNotNull;
 import static dev.langchain4j.service.AiServiceParamsUtil.chatRequestParameters;
 
 import dev.langchain4j.Internal;
-import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.guardrail.ChatExecutor;
 import dev.langchain4j.guardrail.GuardrailRequestParams;
@@ -21,6 +20,7 @@ import dev.langchain4j.model.chat.response.PartialThinking;
 import dev.langchain4j.model.chat.response.PartialThinkingContext;
 import dev.langchain4j.model.chat.response.PartialToolCall;
 import dev.langchain4j.model.chat.response.PartialToolCallContext;
+import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.model.output.TokenUsage;
 import dev.langchain4j.observability.api.event.AiServiceRequestIssuedEvent;
 import dev.langchain4j.rag.content.Content;
@@ -29,6 +29,7 @@ import dev.langchain4j.service.tool.ToolArgumentsErrorHandler;
 import dev.langchain4j.service.tool.ToolExecution;
 import dev.langchain4j.service.tool.ToolExecutionErrorHandler;
 import dev.langchain4j.service.tool.ToolExecutor;
+import dev.langchain4j.service.tool.ToolServiceContext;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -88,9 +89,9 @@ public class AiServiceTokenStream implements TokenStream {
     public AiServiceTokenStream(AiServiceTokenStreamParameters parameters) {
         ensureNotNull(parameters, "parameters");
         this.messages = copy(ensureNotEmpty(parameters.messages(), "messages"));
-        this.effectiveTools = copy(parameters.effectiveTools());
-        this.availableTools = copy(parameters.availableTools());
-        this.toolExecutors = copy(parameters.toolExecutors());
+        this.effectiveTools = parameters.effectiveTools();
+        this.availableTools = parameters.availableTools();
+        this.toolExecutors = parameters.toolExecutors();
         this.toolArgumentsErrorHandler = parameters.toolArgumentsErrorHandler();
         this.toolExecutionErrorHandler = parameters.toolExecutionErrorHandler();
         this.toolExecutor = parameters.toolExecutor();
@@ -204,6 +205,14 @@ public class AiServiceTokenStream implements TokenStream {
                         .build(),
                 invocationContext.chatMemoryId());
 
+        ToolServiceContext toolServiceContext = (effectiveTools != null || availableTools != null)
+                ? ToolServiceContext.builder()
+                        .effectiveTools(effectiveTools)
+                        .availableTools(availableTools)
+                        .toolExecutors(toolExecutors)
+                        .build()
+                : null;
+
         ChatExecutor chatExecutor = ChatExecutor.builder(context.streamingChatModel)
                 .errorHandler(errorHandler)
                 .chatRequest(chatRequest)
@@ -229,8 +238,7 @@ public class AiServiceTokenStream implements TokenStream {
                 errorHandler,
                 initTemporaryMemory(context, messages),
                 new TokenUsage(),
-                availableTools,
-                toolExecutors,
+                toolServiceContext,
                 context.toolService.maxSequentialToolsInvocations(),
                 toolArgumentsErrorHandler,
                 toolExecutionErrorHandler,

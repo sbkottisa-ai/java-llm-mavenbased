@@ -6,7 +6,7 @@ import dev.langchain4j.memory.ChatMemory;
 import dev.langchain4j.service.MemoryId;
 
 /**
- * A tool provider. It is called each time the AI service is called and supplies tools for that specific call.
+ * A tool provider. It is called once when the AI service is invoked and supplies tools for that invocation.
  * <p>
  * Tools returned in {@link ToolProviderResult} will be included in the request to the LLM.
  **/
