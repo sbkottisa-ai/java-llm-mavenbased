@@ -1,0 +1,141 @@
+# Endor Labs full scan for java-llm-mavenbased (Java/Maven)
+# SCA + SAST + container scan. Copy to target repo as .github/workflows/endor-full-scan.yml
+#
+# Prerequisites:
+# - Endor Labs namespace (e.g. sai-learn) and keyless auth or API key
+# - For container scan: Dockerfile in repo root or set CONTAINER_SCAN_IMAGE / skip container job
+#
+name: Endor Labs – Full scan (SCA, SAST, container)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  JAVA_VERSION: "17"
+  MAVEN_OPTS: "-Xmx2g"
+  # Set your Endor namespace (e.g. sai-learn)
+  ENDOR_NAMESPACE: "sai-learn"
+
+jobs:
+  # ----- PR: SCA + SAST + optional container scan -----
+  scan-pr:
+    if: github.event_name == 'pull_request'
+    name: Endor full scan (PR)
+    permissions:
+      security-events: write
+      contents: read
+      actions: read
+      id-token: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java (Maven)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: "maven"
+
+      - name: Install dependencies (Maven)
+        run: |
+          mvn -B install -DskipTests -q
+
+      - name: Build container image for scan (optional)
+        id: container
+        run: |
+          if [ -f Dockerfile ]; then
+            docker build -t local/java-llm-mavenbased:scan .
+            echo "image=local/java-llm-mavenbased:scan" >> $GITHUB_OUTPUT
+            echo "built=true" >> $GITHUB_OUTPUT
+          elif [ -f docker/ollama/Dockerfile ]; then
+            docker build -t local/java-llm-mavenbased:scan docker/ollama
+            echo "image=local/java-llm-mavenbased:scan" >> $GITHUB_OUTPUT
+            echo "built=true" >> $GITHUB_OUTPUT
+          else
+            echo "built=false" >> $GITHUB_OUTPUT
+          fi
+        continue-on-error: true
+
+      - name: Endor full scan – PR (SCA + SAST + container)
+        uses: endorlabs/github-action@v1
+        with:
+          namespace: ${{ env.ENDOR_NAMESPACE }}
+          scan_dependencies: true
+          scan_sast: true
+          scan_container: ${{ steps.container.outputs.built == 'true' }}
+          image: ${{ steps.container.outputs.image }}
+          project_name: java-llm-mavenbased
+          pr: true
+          enable_pr_comments: true
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          scan_summary_output_type: "table"
+          tags: "actor=${{ github.actor }},run-id=${{ github.run_id }},event=pr"
+
+  # ----- Push to main: SCA + SAST + optional container scan + SARIF upload -----
+  scan-main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Endor full scan (main)
+    permissions:
+      id-token: write
+      contents: read
+      security-events: write
+      actions: read
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java (Maven)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: "maven"
+
+      - name: Install dependencies (Maven)
+        run: |
+          mvn -B install -DskipTests -q
+
+      - name: Build container image for scan (optional)
+        id: container
+        run: |
+          if [ -f Dockerfile ]; then
+            docker build -t local/java-llm-mavenbased:scan .
+            echo "image=local/java-llm-mavenbased:scan" >> $GITHUB_OUTPUT
+            echo "built=true" >> $GITHUB_OUTPUT
+          elif [ -f docker/ollama/Dockerfile ]; then
+            docker build -t local/java-llm-mavenbased:scan docker/ollama
+            echo "image=local/java-llm-mavenbased:scan" >> $GITHUB_OUTPUT
+            echo "built=true" >> $GITHUB_OUTPUT
+          else
+            echo "built=false" >> $GITHUB_OUTPUT
+          fi
+        continue-on-error: true
+
+      - name: Endor full scan – main (SCA + SAST + container)
+        uses: endorlabs/github-action@v1
+        with:
+          namespace: ${{ env.ENDOR_NAMESPACE }}
+          scan_dependencies: true
+          scan_sast: true
+          scan_container: ${{ steps.container.outputs.built == 'true' }}
+          image: ${{ steps.container.outputs.image }}
+          project_name: java-llm-mavenbased
+          pr: false
+          scan_summary_output_type: "table"
+          sarif_file: endor-findings.sarif
+          tags: "actor=${{ github.actor }},run-id=${{ github.run_id }},event=main"
+
+      - name: Upload findings to GitHub (SARIF)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: endor-findings.sarif
